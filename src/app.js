@@ -111,6 +111,7 @@ function toast(message, error = false) {
 async function action(fn) {
   if (busy) return;
   busy = true;
+  $("#export").disabled = true;
   document.body.classList.add("busy");
   try {
     await fn();
@@ -119,6 +120,7 @@ async function action(fn) {
     toast(e.message || "Something went wrong. Try again.", true);
   } finally {
     busy = false;
+    $("#export").disabled = !s.bytes;
     document.body.classList.remove("busy");
     drainFileQueue();
   }
@@ -367,7 +369,7 @@ function renderTabs() {
   bar.querySelector('[aria-pressed="true"]').scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 function updateChrome() {
-  $("#export").disabled = !s.bytes;
+  $("#export").disabled = busy || !s.bytes;
   $("#undo").disabled = !history.length;
   $("#redo").disabled = !future.length;
   $("#filename").textContent = s.name;
