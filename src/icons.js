@@ -1,4 +1,5 @@
 const paths = {
+  photo: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m4 18 6-6 4 4 3-3 4 4"/>',
   open: '<path d="M3 8h6l2-3h5a2 2 0 0 1 2 2v2M3 8v11h15l3-10H9l-2 3H3"/>',
   download: '<path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/>',
   text: '<path d="M4 6V3h16v3M12 3v18m-4 0h8"/>',

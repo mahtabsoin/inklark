@@ -112,6 +112,16 @@ export async function loadPdf(bytes) {
     );
   return doc;
 }
+function radioChoices(field) {
+  const labels = field.getOptions();
+  const widgets = field.acroField.getWidgets();
+  const useLabels = labels.length === widgets.length &&
+    labels.every(Boolean) && new Set(labels).size === labels.length;
+  return widgets.map((widget, index) => ({
+    state: widget.getOnValue(),
+    option: useLabels ? labels[index] : widget.getOnValue()?.decodeText(),
+  }));
+}
 export function inspectDocument(doc) {
   const pages = doc.getPages().map((p) => geometry(p));
   const fields = [];
@@ -139,12 +149,13 @@ export function inspectDocument(doc) {
       field.isReadOnly()
     )
       continue;
+    const choices = type === "PDFRadioGroup" ? radioChoices(field) : null;
     let value = "";
     if (type === "PDFTextField") value = field.getText() || "";
     else if (type === "PDFCheckBox") value = field.isChecked();
-    else if (type === "PDFRadioGroup") value = field.getSelected() || "";
+    else if (type === "PDFRadioGroup") value = choices.find(c => c.state === field.acroField.getValue())?.option || "";
     else value = field.getSelected()[0] || "";
-    for (const widget of field.acroField.getWidgets()) {
+    for (const [index, widget] of field.acroField.getWidgets().entries()) {
       const pageRef = widget.P();
       let pageIndex = doc
         .getPages()
@@ -166,7 +177,9 @@ export function inspectDocument(doc) {
         g = pages[pageIndex];
       const a = fromPdf(g, rect.x, rect.y),
         b = fromPdf(g, rect.x + rect.width, rect.y + rect.height);
+      const widgetRef = doc.context.getObjectRef(widget.dict);
       fields.push({
+        ...(widgetRef && { widgetId: widgetRef.objectNumber + "R" + (widgetRef.generationNumber || "") }),
         name: field.getName(),
         type,
         page: pageIndex + 1,
@@ -175,12 +188,24 @@ export function inspectDocument(doc) {
         width: Math.abs(a.x - b.x),
         height: Math.abs(a.y - b.y),
         value,
-        options:
+        ...(choices && { radioOption: choices[index].option }),
+        options: choices ? choices.map(c => c.option) :
           typeof field.getOptions === "function" ? field.getOptions() : [],
         required: field.isRequired(),
+        ...(field instanceof PDFTextField && field.acroField.hasFlag(1 << 24) &&
+          !field.isMultiline() && { cells: field.getMaxLength() || 0 }),
         multiline: field instanceof PDFTextField && field.isMultiline(),
       });
     }
+  }
+  // Some comb fields omit MaxLen. Use the median cell pitch from matching
+  // rows on the same page only when it fits a whole number of cells.
+  for (const row of fields.filter(f => f.cells === 0)) {
+    const pitches = fields.filter(f => f.page === row.page && f.cells > 1 &&
+      Math.abs(f.height - row.height) < 1).map(f => f.width / f.cells).sort((a,b) => a-b);
+    const pitch = pitches[Math.floor(pitches.length / 2)];
+    const count = Math.round(row.width / pitch);
+    if (count > 0 && Math.abs(row.width - count * pitch) < 2) row.cells = count;
   }
   return { pages, fields };
 }
@@ -329,11 +354,16 @@ export async function exportPdf(
     if (item.type === "field") {
       const field = doc.getForm().getField(item.fieldName);
       if (field instanceof PDFTextField) {
+        const row = info.fields.find(f => f.name === item.fieldName && f.page === item.page);
+        if (row?.cells && !field.getMaxLength()) field.setMaxLength(row.cells);
         field.setText(item.value);
         field.setFontSize(item.fontSize);
       } else if (field instanceof PDFCheckBox)
         item.value ? field.check() : field.uncheck();
-      else if (item.value) field.select(item.value);
+      else if (field instanceof PDFRadioGroup && item.value) {
+        const choice = radioChoices(field).find(c => c.option === item.value);
+        field.acroField.setValue(choice.state);
+      } else if (item.value) field.select(item.value);
       else if (typeof field.clear === "function") field.clear();
       continue;
     }
@@ -415,6 +445,35 @@ export async function exportPdf(
     const form = doc.getForm();
     form.updateFieldAppearances(font);
     if (flatten && form.getFields().length) {
+      // A previously edited PDF can retain invisible widgets from removed
+      // pages in its field tree. Only attached widgets belong in the output.
+      const attached = new Set(doc.getPages().flatMap(page =>
+        (page.node.Annots()?.asArray() || []).map(ref => doc.context.lookup(ref))
+      ));
+      const fields = form.getFields();
+      if (fields.some(field => field.acroField.getWidgets().some(w => !attached.has(w.dict)))) {
+        const visibleFields = new Set();
+        for (const field of form.getFields()) {
+          const widgets = field.acroField.getWidgets();
+          const visible = widgets.filter(widget => attached.has(widget.dict));
+          if (!visible.length) continue;
+          visibleFields.add(field.ref);
+          // Keep inherited attributes when detaching from a stale parent.
+          for (const key of ["FT", "Ff", "V", "DV", "DA", "Q", "Opt", "MaxLen"]) {
+            const name = PDFName.of(key);
+            const value = field.acroField.getInheritableAttribute(name);
+            if (value) field.acroField.dict.set(name, value);
+          }
+          field.acroField.dict.delete(PDFName.of("Parent"));
+          if (visible.length !== widgets.length) {
+            const kids = field.acroField.Kids();
+            for (let i = kids.size() - 1; i >= 0; i--) {
+              if (!attached.has(doc.context.lookup(kids.get(i)))) kids.remove(i);
+            }
+          }
+        }
+        form.acroForm.dict.set(PDFName.of("Fields"), doc.context.obj([...visibleFields]));
+      }
       // pdf-lib can leave page references to deleted radio-group widgets.
       // Capture each field's annotations before flattening deletes its objects.
       const widgets = new Set(
@@ -443,10 +502,8 @@ export async function exportPdf(
         if (!annotations.size()) page.node.delete(PDFName.of("Annots"));
       }
     }
-  } catch {
-    throw Error(
-      "A form value could not be saved. Check its characters and available options.",
-    );
+  } catch (error) {
+    throw Error("Could not finish the PDF: " + error.message, { cause: error });
   }
   return doc.save({ updateFieldAppearances: false });
 }

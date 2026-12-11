@@ -21,6 +21,9 @@ import {
   saveVault,
   importVault,
 } from "./vault.js";
+import { readPhoto, paintPhoto, applyPhotos } from "./photos.js";
+let photos = new Map();
+let pendingPhoto;
 import { demoPdf } from "./demo.js";
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
@@ -42,7 +45,9 @@ let history = [],
   future = [],
   bridge = null,
   modalCleanup = null;
-const s = {
+const documents = [];
+const fileQueue = [];
+let s = {
   bytes: null,
   pdf: null,
   info: null,
@@ -64,6 +69,7 @@ $("#app").innerHTML = `
     <div class="header-center"><span class="privacy-dot"></span> Local PDF workspace</div>
     <div class="header-actions"><button class="button subtle" id="open">${icon("open")}<span>Open PDF</span></button><button class="button primary" id="export" disabled>${icon("download")}<span>Review & finish</span></button></div>
   </header>
+  <nav id="document-tabs" aria-label="Open documents" hidden></nav>
   <div class="toolbar" aria-label="PDF editing tools">
     <div class="tool-group">
       <button class="tool active" data-tool="cursor" title="Select and move (V)" aria-label="Select and move" aria-pressed="true">${icon("cursor")}</button>
@@ -71,6 +77,7 @@ $("#app").innerHTML = `
       <button class="tool" data-tool="text" title="Add text (T)">${icon("text")}<span>Text</span></button>
       <button class="tool" data-tool="check" title="Add checkmark (C)">${icon("box")}<span>Check</span></button>
       <button class="tool" data-tool="date" title="Add today's date (D)">${icon("calendar")}<span>Date</span></button>
+      <button class="tool" data-tool="photo" title="Place photo" aria-label="Place photo">${icon("photo")}<span>Photo</span></button><input type="file" id="photo-file" accept="image/jpeg,image/png,image/webp" hidden>
       <button class="tool signature-tool" data-tool="signature" title="Place signature (S)">${icon("pen")}<span>Signature</span></button>
     </div>
     <div class="tool-group secondary-tools"><button class="tool" id="undo" title="Undo (Ctrl+Z)" aria-label="Undo" disabled>${icon("undo")}</button><button class="tool" id="redo" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled>${icon("redo")}</button><span class="tool-divider"></span><button class="tool" id="zoom-out" aria-label="Zoom out">${icon("minus")}</button><button class="tool zoom" id="fit" title="Fit page width">100%</button><button class="tool" id="zoom-in" aria-label="Zoom in">${icon("plus")}</button></div>
@@ -113,6 +120,7 @@ async function action(fn) {
   } finally {
     busy = false;
     document.body.classList.remove("busy");
+    drainFileQueue();
   }
 }
 function snapshot() {
@@ -124,6 +132,7 @@ function remember() {
   future = [];
 }
 function changed() {
+  if (syncButtonAppearances()) action(() => renderPage(false, true));
   if (s.selected) s.confirmed.delete(s.selected);
   else s.confirmed.clear();
   updateChrome();
@@ -140,6 +149,7 @@ function download(data, filename, type = "application/pdf") {
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 function closeModal() {
+  setTimeout(drainFileQueue, 0);
   if (modalCleanup) {
     const fn = modalCleanup;
     modalCleanup = null;
@@ -171,13 +181,19 @@ function pick() {
   $("#file-input").value = "";
   $("#file-input").click();
 }
+function queueFiles(files) {
+  fileQueue.push(...files);
+  drainFileQueue();
+}
+function drainFileQueue() {
+  if (!busy && fileQueue.length && !document.querySelector("dialog[open]")) {
+    const file = fileQueue.shift();
+    action(() => openFile(file));
+  }
+}
 async function openFile(file) {
   if (!file) return;
-  if (
-    s.items.length &&
-    !confirm("Open another document? Your current edits have not been saved.")
-  )
-    return;
+
   if (file.size > MAX_BYTES * 1.5)
     throw Error("Choose a PDF under 30 MB or a request under 45 MB.");
   if (/\.json$/i.test(file.name))
@@ -269,24 +285,20 @@ async function openPdf(bytes, name, items = [], note = "") {
     standardFontDataUrl: new URL("pdf-assets/standard_fonts/", base).href,
     wasmUrl: new URL("pdf-assets/wasm/", base).href,
   }).promise;
-  if (s.pdf) await s.pdf.destroy();
-  Object.assign(s, {
-    bytes,
-    name: cleanName(name),
-    info,
-    pdf,
-    hash: await sha256(bytes),
-    page: 1,
-    items,
-    selected: null,
-    note,
-    tool: "cursor",
-    encryptedCopy: false,
-  });
-  if (bridge && bridge.requestHash !== s.hash) bridge = null;
+  const hash = await sha256(bytes);
+  stashDocument();
+  s = {
+    bytes, name: cleanName(name), info, pdf, hash, page: 1, scale: 1, items,
+    selected: null, note, tool: "cursor", encryptedCopy: false,
+    confirmed: new Set(), signatureChoice: null,
+  };
+  documents.push(s);
   history = [];
   future = [];
-  s.confirmed.clear();
+  photos = new Map();
+  pendingPhoto = null;
+  bridge = null;
+  renderTabs();
   $("#empty-state").hidden = true;
   $("#page-scroll").hidden = false;
   $("#document-meta").hidden = false;
@@ -295,6 +307,64 @@ async function openPdf(bytes, name, items = [], note = "") {
   renderInspector();
   await renderPage(true);
   await renderThumbnails();
+}
+function stashDocument() {
+  if (!s.pdf) return;
+  const scroll = $("#page-scroll");
+  Object.assign(s, { history, future, photos, pendingPhoto, bridge,
+    scrollX: scroll.scrollLeft, scrollY: scroll.scrollTop });
+}
+async function showDocument(doc) {
+  if (doc === s) return;
+  stashDocument();
+  s = doc;
+  ({ history, future, photos, pendingPhoto, bridge } = s);
+  $(".details-sidebar").classList.remove("mobile-open");
+  renderTabs();
+  renderInspector();
+  updateChrome();
+  await renderPage();
+  $("#page-scroll").scrollTo(s.scrollX, s.scrollY);
+  await renderThumbnails();
+}
+async function closeDocument(doc) {
+  if (doc.items.length && !confirm("Close " + doc.name + " and discard its session edits?")) return;
+  const index = documents.indexOf(doc);
+  documents.splice(index, 1);
+  if (doc === s) await showDocument(documents[Math.min(index, documents.length - 1)]);
+  else renderTabs();
+  await doc.pdf.destroy();
+}
+function renderTabs() {
+  const bar = $("#document-tabs");
+  bar.replaceChildren();
+  bar.hidden = documents.length < 2;
+  if (bar.hidden) return;
+  for (const doc of documents) {
+    const group = document.createElement("div");
+    group.className = "document-tab";
+    const select = document.createElement("button");
+    select.textContent = doc.name;
+    select.title = doc.name;
+    select.setAttribute("aria-pressed", String(doc === s));
+    select.onclick = () => action(() => showDocument(doc));
+    const close = document.createElement("button");
+    close.innerHTML = icon("close");
+    close.setAttribute("aria-label", "Close " + doc.name);
+    close.onclick = () => action(() => closeDocument(doc));
+    group.append(select, close);
+    bar.append(group);
+    select.onkeydown = e => {
+      if (!["ArrowLeft","ArrowRight"].includes(e.key)) return;
+      e.preventDefault();
+      const next = (documents.indexOf(doc) + (e.key === "ArrowLeft" ? -1 : 1) + documents.length) % documents.length;
+      action(async () => {
+        await showDocument(documents[next]);
+        bar.querySelector('[aria-pressed="true"]').focus();
+      });
+    };
+  }
+  bar.querySelector('[aria-pressed="true"]').scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 function updateChrome() {
   $("#export").disabled = !s.bytes;
@@ -330,7 +400,21 @@ function updateChrome() {
   for (const el of document.querySelectorAll(".thumbnail"))
     el.classList.toggle("selected", Number(el.dataset.page) === s.page);
 }
-async function renderPage(fit = false) {
+function syncButtonAppearances() {
+  let updated = false;
+  for (const f of s.info?.fields || []) {
+    if (!f.widgetId || !["PDFCheckBox", "PDFRadioGroup"].includes(f.type)) continue;
+    const edit = s.items.find(i => i.type === "field" && i.fieldName === f.name);
+    const value = edit ? (f.type === "PDFRadioGroup" ? edit.value === f.radioOption : !!edit.value) : null;
+    const storage = s.pdf.annotationStorage;
+    if ((storage.getRawValue(f.widgetId)?.value ?? null) !== value) {
+      storage.setValue(f.widgetId, { value });
+      updated = true;
+    }
+  }
+  return updated;
+}
+async function renderPage(fit = false, canvasOnly = false) {
   if (!s.pdf) return;
   const id = ++currentRender,
     page = await s.pdf.getPage(s.page),
@@ -366,11 +450,12 @@ async function renderPage(fit = false) {
   $("#page-surface").style.height = `${size.height}px`;
   canvas.style.width = `${size.width}px`;
   canvas.style.height = `${size.height}px`;
+  syncButtonAppearances();
   renderingTask = page.render({
     canvasContext: canvas.getContext("2d"),
     viewport: size,
     transform: [ratio, 0, 0, ratio, 0, 0],
-    annotationMode: pdfjs.AnnotationMode.ENABLE,
+    annotationMode: pdfjs.AnnotationMode.ENABLE_STORAGE,
   });
   try {
     await renderingTask.promise;
@@ -378,7 +463,7 @@ async function renderPage(fit = false) {
     if (e.name !== "RenderingCancelledException") throw e;
   }
   if (id !== currentRender) return;
-  renderNativeFields();
+  if (!canvasOnly) renderNativeFields();
   renderOverlays();
   updateChrome();
 }
@@ -434,7 +519,7 @@ function renderNativeFields() {
       ),
       value = item?.value ?? f.value;
     const el = document.createElement(
-      ["PDFDropdown", "PDFRadioGroup", "PDFOptionList"].includes(f.type)
+      ["PDFDropdown", "PDFOptionList"].includes(f.type)
         ? "select"
         : f.multiline
           ? "textarea"
@@ -452,6 +537,12 @@ function renderNativeFields() {
     if (f.type === "PDFCheckBox") {
       el.type = "checkbox";
       el.checked = !!value;
+    } else if (f.type === "PDFRadioGroup") {
+      el.type = f.options.length === 1 ? "checkbox" : "radio";
+      el.name = f.name;
+      el.value = f.radioOption;
+      el.checked = value === f.radioOption;
+      el.setAttribute("aria-label", f.name + " " + f.radioOption);
     } else if (el.tagName === "SELECT") {
       for (const v of ["", ...f.options]) el.add(new Option(v, v));
       el.value = value;
@@ -459,6 +550,14 @@ function renderNativeFields() {
       if (el.tagName === "INPUT") el.type = "text";
       el.value = value;
       el.style.fontSize = `${Math.min(12, f.height * 0.65) * s.scale}px`;
+    }
+    if (f.cells) {
+      el.classList.add("comb-field");
+      el.maxLength = f.cells;
+      const pitch = f.width * s.scale / f.cells;
+      el.style.fontSize = Math.min(parseFloat(el.style.fontSize), pitch * 1.4) + "px";
+      el.style.letterSpacing = `calc(${pitch}px - 1ch)`;
+      el.style.paddingLeft = `calc((${pitch}px - 1ch) / 2)`;
     }
     if (item?.needsReview && !s.confirmed.has(item.id))
       el.classList.add("needs-review");
@@ -484,7 +583,7 @@ function renderNativeFields() {
         fieldName: f.name,
         label: original?.label || f.name,
         fontSize: original?.fontSize || 12,
-        value: f.type === "PDFCheckBox" ? el.checked : el.value,
+        value: f.type === "PDFCheckBox" ? el.checked : f.type === "PDFRadioGroup" && !el.checked ? "" : el.value,
       };
       delete updated.name;
       delete updated.options;
@@ -513,7 +612,11 @@ function renderOverlays() {
       `${item.label}: ${item.type === "signature" ? "signature location" : item.value}`,
     );
     position(el, item);
-    if (item.type === "signature") {
+    if (item.type === "photo") {
+      const canvas = document.createElement("canvas");
+      paintPhoto(canvas, photos.get(item.id), item, s.scale * devicePixelRatio);
+      el.append(canvas);
+    } else if (item.type === "signature") {
       const sig = vault?.signatures.find((sig) => sig.id === item.signerId);
       if (sig) {
         const img = document.createElement("img");
@@ -527,7 +630,41 @@ function renderOverlays() {
     } else if (item.type === "check")
       el.innerHTML = item.value ? icon("check") : "";
     else {
-      el.textContent = item.value || "Type here";
+      if (item.id === s.selected && item.type === "text") {
+        const editor = document.createElement("textarea");
+        editor.className = "inline-text";
+        editor.setAttribute("aria-label", item.label || "Text");
+        editor.placeholder = "Type here";
+        editor.value = item.value;
+        editor.maxLength = 2000;
+        editor.wrap = "off";
+        editor.onpointerdown = editor.ondblclick = e => e.stopPropagation();
+        editor.onkeydown = e => {
+          e.stopPropagation();
+          if (e.key === "Escape") el.focus();
+        };
+        let recorded = false;
+        editor.onblur = () => { recorded = false; };
+        editor.oninput = () => {
+          if (!recorded) remember();
+          recorded = true;
+          item.value = editor.value;
+          s.confirmed.delete(item.id);
+          const sidebar = $("#item-value");
+          if (sidebar) sidebar.value = item.value;
+          if ($("#confirm-field")) $("#confirm-field").checked = false;
+          updateChrome();
+        };
+        el.setAttribute("role", "group");
+        el.append(editor);
+        const grip = document.createElement("span");
+        grip.className = "text-move-handle";
+        grip.title = "Move text box";
+        grip.innerHTML = icon("cursor");
+        el.append(grip);
+      } else {
+        el.textContent = item.value || "Type here";
+      }
       el.style.fontSize = `${item.fontSize * s.scale}px`;
       el.style.color = item.color;
       el.style.lineHeight = "1.2";
@@ -538,6 +675,7 @@ function renderOverlays() {
         s.selected = item.id;
         renderInspector();
         renderOverlays();
+        $(".overlay.selected .inline-text")?.focus();
       }
       if (e.key === "Delete") {
         removeSelected();
@@ -546,7 +684,7 @@ function renderOverlays() {
     el.ondblclick = () => {
       s.selected = item.id;
       renderInspector();
-      $("#item-value")?.focus();
+      ($(".overlay.selected .inline-text") || $("#item-value"))?.focus();
     };
     if (s.selected === item.id) {
       const handle = document.createElement("span");
@@ -564,7 +702,7 @@ function beginDrag(e, item, resize = false) {
   e.stopPropagation();
   s.selected = item.id;
   renderInspector();
-  if (innerWidth < 641) $(".details-sidebar").classList.add("mobile-open");
+  if (innerWidth < 641 && item.type !== "text") $(".details-sidebar").classList.add("mobile-open");
   const el = e.currentTarget.closest(".overlay"),
     start = {
       x: e.clientX,
@@ -588,7 +726,13 @@ function beginDrag(e, item, resize = false) {
       moved = true;
       s.confirmed.clear();
     }
-    if (resize) {
+    if (resize && item.type === "signature") {
+      const ratio = vault?.signatures.find(sig => sig.id === item.signerId)?.ratio || start.w / start.h;
+      const width = start.w + (dx * ratio * ratio + dy * ratio) / (ratio * ratio + 1);
+      item.width = Math.min(g.displayWidth - item.x, (g.displayHeight - item.y) * ratio,
+        Math.max(10, 3 * ratio, width));
+      item.height = item.width / ratio;
+    } else if (resize) {
       item.width = Math.max(
         10,
         Math.min(g.displayWidth - item.x, start.w + dx),
@@ -608,6 +752,7 @@ function beginDrag(e, item, resize = false) {
       );
     }
     position(el, item);
+    if (resize && item.type === "photo") paintPhoto(el.querySelector("canvas"), photos.get(item.id), item, s.scale);
   };
   target.onpointerup = () => {
     target.onpointermove = null;
@@ -615,6 +760,7 @@ function beginDrag(e, item, resize = false) {
     renderOverlays();
     renderInspector();
     updateChrome();
+    if (!moved && !resize && item.type === "text") $(".overlay.selected .inline-text")?.focus();
   };
 }
 function renderInspector() {
@@ -631,7 +777,7 @@ function renderInspector() {
     $("#save-request")?.addEventListener("click", () =>
       action(async () =>
         download(
-          JSON.stringify(await makePacket(s.bytes, s.name, s.items, s.note)),
+          JSON.stringify(await makePacket(await applyPhotos(s.bytes, s.items, s.info.pages, photos), s.name, s.items.filter(i => i.type !== "photo"), s.note)),
           s.name.replace(/\.pdf$/i, "") + ".fillsign.json",
           "application/json",
         ),
@@ -640,13 +786,25 @@ function renderInspector() {
     return;
   }
   $("#inspector").innerHTML =
-    `<div class="sidebar-section"><div class="section-heading"><h2>${item.type === "signature" ? "Signature placement" : item.type === "field" ? "Form field" : item.type === "check" ? "Checkmark" : "Text"}</h2><button class="tool danger" id="delete-item" aria-label="Delete selected item">${icon("trash")}</button></div>
-    ${!["signature", "check"].includes(item.type) && typeof item.value !== "boolean" ? `<label class="field-label" for="item-value">${esc(item.label)}</label><textarea id="item-value" rows="3">${esc(item.value)}</textarea>` : ""}
+    `<div class="sidebar-section"><div class="section-heading"><h2>${item.type === "photo" ? "Photo" : item.type === "signature" ? "Signature placement" : item.type === "field" ? "Form field" : item.type === "check" ? "Checkmark" : "Text"}</h2><button class="tool danger" id="delete-item" aria-label="Delete selected item">${icon("trash")}</button></div>
+    ${!["photo", "signature", "check"].includes(item.type) && typeof item.value !== "boolean" ? `<label class="field-label" for="item-value">${esc(item.label)}</label><textarea id="item-value" rows="3">${esc(item.value)}</textarea>` : ""}
+    ${item.type === "photo" ? [["zoom","Crop zoom",1,4],["panX","Horizontal crop",0,1],["panY","Vertical crop",0,1]].map(([key,label,min,max]) => `<label class="field-label">${label}<input type="range" data-crop="${key}" min="${min}" max="${max}" step="0.01" value="${item[key]}"></label>`).join("") : ""}
     ${item.type === "signature" ? `<p class="muted">Choose whose signature belongs here. You approve signing at the end.</p><div id="signature-options">${vault?.signatures.length ? vault.signatures.map((sig) => `<button class="signature-option ${item.signerId === sig.id ? "chosen" : ""}" data-sig="${esc(sig.id)}"><img src="${sig.png}" alt=""><span>${esc(sig.name)}</span></button>`).join("") : `<button class="button secondary full" id="unlock-for-item">${icon("lock")} ${vault ? "Add a signature" : "Unlock signatures"}</button>`}</div>` : ""}
     ${item.type === "text" ? `<div class="field-row"><label>Size<input id="font-size" type="number" min="6" max="72" value="${item.fontSize}"></label><label>Ink<input id="ink-color" type="color" value="${item.color}"></label></div>` : ""}
     ${item.source ? `<div class="source-note"><strong>Agent-reported source</strong><p>${esc(item.source)}</p></div>` : ""}
     ${item.needsReview ? `<div class="review-note">${icon("question")}<p>${esc(item.question || (item.sensitive ? "Check this sensitive answer against a trusted source." : "Check this answer before signing."))}</p></div><label class="check-label"><input type="checkbox" id="confirm-field" ${s.confirmed.has(item.id) ? "checked" : ""}> I checked this answer</label>` : ""}
     <p class="placement-note">Page ${item.page}. Drag to move; use the corner to resize.</p></div>`;
+  for (const control of document.querySelectorAll("[data-crop]")) {
+    let recorded = false;
+    control.oninput = () => {
+      if (!recorded) remember();
+      recorded = true;
+      item[control.dataset.crop] = Number(control.value);
+      renderOverlays();
+      updateChrome();
+    };
+    control.onchange = () => { recorded = false; };
+  }
   $("#delete-item").onclick = removeSelected;
   $("#item-value")?.addEventListener("change", (e) => {
     remember();
@@ -697,11 +855,22 @@ function removeSelected() {
   changed();
   renderNativeFields();
 }
+$("#photo-file").onchange = () => action(async () => {
+  const input = $("#photo-file");
+  if (!input.files.length) return;
+  const file = input.files[0];
+  input.value = "";
+  pendingPhoto = await readPhoto(file);
+  s.tool = "photo";
+  updateChrome();
+  toast("Click the photo box to place your photo.");
+});
 async function setTool(tool) {
   if (!s.pdf) {
     toast("Open a PDF first.");
     return;
   }
+  if (tool === "photo") { $("#photo-file").click(); return; }
   if (tool === "signature" && !vault) {
     vaultDialog(() => setTool("signature"));
     return;
@@ -736,6 +905,7 @@ $("#page-surface").addEventListener("pointerdown", (e) => {
         : type === "signature"
           ? 150 / (sig?.ratio || 3)
           : 24;
+  if (type === "photo") { w = 100; h = 125; }
   w = Math.min(w, g.displayWidth);
   h = Math.min(h, g.displayHeight);
   remember();
@@ -765,12 +935,20 @@ $("#page-surface").addEventListener("pointerdown", (e) => {
       type === "signature" ? "Signature" : s.tool === "date" ? "Date" : "Text",
     signerId: sig?.id,
   };
+  if (type === "photo") {
+    Object.assign(item, { label: "Photo", zoom: 1, panX: 0.5, panY: 0.5 });
+    photos.set(item.id, pendingPhoto);
+    pendingPhoto = null;
+  }
   s.items.push(item);
   s.selected = item.id;
   s.tool = "cursor";
   changed();
-  if (innerWidth < 641) $(".details-sidebar").classList.add("mobile-open");
-  if (type === "text") $("#item-value")?.focus();
+  if (type === "text") {
+    e.preventDefault();
+    $(".details-sidebar").classList.remove("mobile-open");
+    $(".overlay.selected .inline-text")?.focus();
+  } else if (innerWidth < 641) $(".details-sidebar").classList.add("mobile-open");
 });
 
 function renderVault() {
@@ -1130,7 +1308,7 @@ async function review() {
       item.id,
       vault.signatures.find((sig) => sig.id === item.signerId).png,
     );
-  const bytes = await exportPdf(s.bytes, s.items, { signatures });
+  const bytes = await exportPdf(await applyPhotos(s.bytes, s.items, s.info.pages, photos), s.items.filter(i => i.type !== "photo"), { signatures });
   const outputHash = await sha256(bytes);
   const preview = await pdfjs.getDocument({
     data: bytes.slice(),
@@ -1295,7 +1473,7 @@ function privacy() {
 
 $("#open").onclick = pick;
 $("#choose-pdf").onclick = pick;
-$("#file-input").onchange = (e) => action(() => openFile(e.target.files[0]));
+$("#file-input").onchange = (e) => queueFiles(e.target.files);
 $("#sample").onclick = () =>
   action(async () => {
     if (
@@ -1360,7 +1538,7 @@ document.addEventListener("drop", (e) => {
   e.preventDefault();
   dragDepth = 0;
   $("#drop-overlay").hidden = true;
-  action(() => openFile(e.dataTransfer.files[0]));
+  queueFiles(e.dataTransfer.files);
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
@@ -1398,7 +1576,7 @@ setInterval(() => {
   if (vault && Date.now() - lastActivity > 5 * 60 * 1000) lockVault();
 }, 10000);
 window.addEventListener("beforeunload", (e) => {
-  if (s.items.length) {
+  if (documents.some(doc => doc.items.length)) {
     e.preventDefault();
     e.returnValue = "";
   }
@@ -1417,13 +1595,6 @@ async function loadBridge() {
   const params = new URLSearchParams(location.hash.slice(1)),
     token = params.get("request");
   if (!token) return;
-  if (
-    s.items.length &&
-    !confirm(
-      "Open this agent draft? Save your current unsigned draft first if you need its edits.",
-    )
-  )
-    return;
   historyReplace();
   if (!/^[A-Za-z0-9_-]{43}$/.test(token))
     throw Error("The request link is invalid.");
@@ -1437,12 +1608,12 @@ async function loadBridge() {
       "This signing request expired or was already opened. Ask your agent to create a new one.",
     );
   const packet = await response.json();
+  await openPacket(packet);
   bridge = {
     origin: location.origin,
     token,
     requestHash: packet.document.sha256,
   };
-  await openPacket(packet);
 }
 function historyReplace() {
   window.history.replaceState(null, "", location.pathname + location.search);

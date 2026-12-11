@@ -70,6 +70,7 @@ try {
     height: box.height - 12,
   };
   const screenshot = () => existingPage.screenshot({ clip, caret: "hide" });
+  const originalCanvas = await existingPage.locator("#pdf-canvas").boundingBox();
   const visible = await screenshot();
   await painted.evaluate((el) => {
     el.style.visibility = "hidden";
@@ -108,6 +109,9 @@ try {
   await existingPage.waitForFunction(
     () => !document.querySelector("#native-fields input"),
   );
+  const exportedCanvas = await existingPage.locator("#pdf-canvas").boundingBox();
+  clip.x += exportedCanvas.x - originalCanvas.x;
+  clip.y += exportedCanvas.y - originalCanvas.y;
   assert.ok(
     (await screenshot()).equals(underlying),
     "Export must preserve the original painted answer",
@@ -152,6 +156,27 @@ try {
   const surface = page.locator("#page-surface"),
     scale = await surface.evaluate((el) => el.clientWidth / 612);
   await surface.click({ position: { x: 80 * scale, y: 500 * scale } });
+  const signature = page.locator(".overlay.signature.selected");
+  const initial = await signature.boundingBox();
+  const corner = await signature.locator(".resize-handle").boundingBox();
+  await page.mouse.move(corner.x + 4, corner.y + 4);
+  await page.mouse.down();
+  await page.mouse.move(corner.x + 64, corner.y + 4, { steps: 4 });
+  await page.mouse.up();
+  const resized = await signature.boundingBox();
+  assert.ok(resized.width > initial.width + 10);
+  assert.ok(Math.abs(initial.width / initial.height - resized.width / resized.height) < 0.02);
+  const sample = Buffer.from(await demoPdf());
+  await page.locator("#file-input").setInputFiles(["second.pdf", "third.pdf"].map(name =>
+    ({ name, mimeType: "application/pdf", buffer: sample })));
+  const tabs = page.locator("#document-tabs");
+  await tabs.getByRole("button", {name:"third.pdf", exact:true}).waitFor();
+  await page.waitForSelector("body:not(.busy)");
+  await tabs.getByRole("button", {name:"sample-contact-form.pdf", exact:true}).click();
+  await signature.waitFor();
+  await page.waitForSelector("body:not(.busy)");
+  assert.equal(await page.getByRole("textbox", {name:"full_name",exact:true}).inputValue(), "Jane Example");
+  assert.ok(Math.abs((await signature.boundingBox()).width - resized.width) < 1);
   await page.screenshot({ path: "test-results/desktop-editing.png" });
   await page
     .getByRole("button", { name: "Review & finish", exact: true })
@@ -225,8 +250,23 @@ try {
   await phone
     .locator("#page-surface")
     .click({ position: { x: 60 * phoneScale, y: 620 * phoneScale } });
-  await phone.locator("#item-value").fill("Mobile note");
-  await phone.locator("#item-value").press("Tab");
+  const inline = phone.locator(".overlay.selected .inline-text");
+  assert.ok(await inline.evaluate(el => el === document.activeElement));
+  await phone.keyboard.type("Mobile note!");
+  await phone.keyboard.press("Backspace");
+  assert.equal(await inline.inputValue(), "Mobile note");
+  assert.equal(await phone.locator("#item-value").inputValue(), "Mobile note");
+  const grip = phone.locator(".text-move-handle");
+  const beforeMove = await inline.boundingBox();
+  const handle = await grip.boundingBox();
+  await phone.mouse.move(handle.x + 3, handle.y + 3);
+  await phone.mouse.down();
+  await phone.mouse.move(handle.x + 23, handle.y + 3, { steps: 4 });
+  await phone.mouse.up();
+  assert.ok((await inline.boundingBox()).x > beforeMove.x + 10);
+  await phone.locator("#export").click();
+  await phone.locator("#review-canvas").waitFor();
+  await phone.locator("#back-edit").click();
   await phone.screenshot({ path: "test-results/mobile-editing.png" });
   assert.ok(
     await phone.evaluate(
